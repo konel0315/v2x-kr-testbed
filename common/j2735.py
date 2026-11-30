@@ -3,9 +3,15 @@
 SAE에서 받은 ASN.1 파일을 pycrate로 컴파일한 모듈(common/j2735_gen.py)을 사용한다.
 그 모듈은 scripts/build_j2735.sh 로 만들며, SAE 라이선스 때문에 GitHub에 올리지 않는다.
 """
+import threading
 import time
 
+from pycrate_core.charpy import Charpy
+
+from common import guard
 from common import j2735_gen  # scripts/build_j2735.sh 가 만든 파일
+
+_LOCK = threading.RLock()     # pycrate 객체는 하나라서 여러 스레드가 동시에 쓰지 않게 한다
 
 _MF = j2735_gen.MessageFrame.MessageFrame
 
@@ -55,22 +61,37 @@ def make_bsm(msg_cnt, temp_id, lat, lon, speed, heading, accel=0.0,
                    "auxBrakes": "unavailable"},
         "size": {"width": width_cm, "length": length_cm},
     }
-    _MF.set_val({"messageId": BSM_ID,
-                 "value": ("BasicSafetyMessage", {"coreData": core})})
-    return _MF.to_uper()
+    with _LOCK:
+        _MF.set_val({"messageId": BSM_ID,
+                     "value": ("BasicSafetyMessage", {"coreData": core})})
+        return _MF.to_uper()
 
 
 def decode(frame):
-    """UPER 바이트를 MessageFrame으로 풀어 (메시지 이름, 내용 dict)로 돌려준다."""
-    _MF.from_uper(frame)
-    v = _MF.get_val()
+    """UPER 바이트를 MessageFrame으로 풀어 (메시지 이름, 내용 dict)로 돌려준다.
+    M-01: 크기 상한, 해석 시간 상한, 끝까지 다 읽혔는지(뒤에 남는 바이트가 없는지) 확인한다.
+    형식이 틀리면 ValueError."""
+    guard.check_size(frame)
+    with _LOCK, guard.time_budget():
+        char = Charpy(frame)
+        try:
+            _MF.from_uper(char)
+        except guard.Reject:
+            raise
+        except Exception as e:
+            raise ValueError(f"J2735 해석 실패: {type(e).__name__}")
+        rest = char.len_bit()
+        if rest >= 16 or (rest >= 8 and frame[-1] != 0):     # 0으로 된 1바이트 채움만 허용
+            raise ValueError("J2735 뒤에 남는 바이트가 있음")
+        v = _MF.get_val()
     return v["value"][0], v["value"][1]
 
 
 def encode_frame(msg_id, name, value):
     """임의의 J2735 메시지를 MessageFrame UPER로 인코딩한다."""
-    _MF.set_val({"messageId": msg_id, "value": (name, value)})
-    return _MF.to_uper()
+    with _LOCK:
+        _MF.set_val({"messageId": msg_id, "value": (name, value)})
+        return _MF.to_uper()
 
 
 def moy_and_dsecond(t=None):

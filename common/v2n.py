@@ -2,6 +2,8 @@
 
 실제로는 휴대폰망과 인터넷을 지나지만, 여기서는 내 PC 안의 TCP 연결로 흉내 낸다.
   - 전송 구간: TLS 1.3 (TTAK.KO-12.0432: 관제센터는 TLS 보안 채널). 센터 인증서는 시험용 TLS CA가 발급.
+  - T-11: 접속하는 차량 단말도 TLS 인증서를 내야 한다(상호 TLS). 단말 인증서도 시험용 TLS CA가 발급한다.
+    인증서·키 폴더는 나만 읽고 쓸 수 있게(700/600) 둔다.
   - 내용: V2X와 같은 IEEE 1609.2 서명 메시지를 그대로 실어 보낸다. 받는 쪽은 V2X와 똑같이 검증한다.
     (휴대폰망을 지나도 메시지 서명을 유지: 5GAA Uu 프로파일과 같은 방식)
   - 한 덩어리 = [길이 4바이트][WSMP(PSID + 1609.2 메시지)]
@@ -27,6 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TLS_DIR = os.environ.get("V2N_TLS_DIR", os.path.join(ROOT, "center", "tls"))
 CENTER = (os.environ.get("V2N_HOST", "127.0.0.1"), int(os.environ.get("V2N_PORT", "9443")))
 SERVER_NAME = "tmc.v2x.local"          # 센터 TLS 인증서의 이름 (클라이언트가 확인)
+MAX_FRAME = 2048                       # 덩어리 하나 최대 바이트 (AV-02)
+MAX_INBOX = 1000                       # 받은 편지함 최대 개수 (AV-02)
 
 
 # ------------------------------------------------------------ TLS 인증서 (시험용)
@@ -37,12 +41,22 @@ def _write(path, data, secret=False):
         os.chmod(path, 0o600)
 
 
+def _mkdir_private(path):
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
 def ensure_tls():
     """시험용 TLS CA와 교통센터 서버 인증서가 없으면 만든다. → (ca.pem, server.pem, server.key)"""
-    ca_p, crt_p, key_p = (os.path.join(TLS_DIR, f) for f in ("ca.pem", "server.pem", "server.key"))
-    if all(os.path.exists(p) for p in (ca_p, crt_p, key_p)):
+    ca_p, crt_p, key_p, cakey_p = (os.path.join(TLS_DIR, f)
+                                   for f in ("ca.pem", "server.pem", "server.key", "ca.key"))
+    if all(os.path.exists(p) for p in (ca_p, crt_p, key_p, cakey_p)):
         return ca_p, crt_p, key_p
-    os.makedirs(TLS_DIR, exist_ok=True)
+    if os.path.isdir(TLS_DIR):                                   # 예전 판(CA 키 없음)은 새로 만든다
+        for f in os.listdir(TLS_DIR):
+            if f.endswith((".pem", ".key")):
+                os.remove(os.path.join(TLS_DIR, f))
+    _mkdir_private(TLS_DIR)
     now = datetime.datetime.now(datetime.timezone.utc)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "V2X Testbed TLS CA")])
@@ -68,26 +82,63 @@ def ensure_tls():
                x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
            .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
            .sign(ca_key, hashes.SHA256()))
-    _write(ca_p, ca.public_bytes(serialization.Encoding.PEM))
+    _write(cakey_p, ca_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()), secret=True)
     _write(crt_p, crt.public_bytes(serialization.Encoding.PEM))
     _write(key_p, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                     serialization.NoEncryption()), secret=True)
+    _write(ca_p, ca.public_bytes(serialization.Encoding.PEM))     # 마지막에 써서 '다 만들어짐' 표시로 쓴다
     return ca_p, crt_p, key_p
 
 
+def ensure_client(name):
+    """T-11: 차량 단말의 TLS 인증서(시험용 TLS CA 발급)가 없으면 만든다. → (cert.pem, key.pem)
+    실제로는 통신사·센터 운영자가 단말 등록 때 발급한다."""
+    ca_p = os.path.join(TLS_DIR, "ca.pem")
+    if not os.path.exists(ca_p):
+        raise ConnectionError("센터 TLS CA가 아직 없음 (센터가 먼저 만든다)")
+    d = os.path.join(TLS_DIR, "clients")
+    crt_p, key_p = os.path.join(d, f"{name}.pem"), os.path.join(d, f"{name}.key")
+    if os.path.exists(crt_p) and os.path.exists(key_p):
+        return crt_p, key_p
+    _mkdir_private(d)
+    with open(ca_p, "rb") as f:
+        ca = x509.load_pem_x509_certificate(f.read())
+    with open(os.path.join(TLS_DIR, "ca.key"), "rb") as f:
+        ca_key = serialization.load_pem_private_key(f.read(), None)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    key = ec.generate_private_key(ec.SECP256R1())
+    crt = (x509.CertificateBuilder()
+           .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+           .issuer_name(ca.subject).public_key(key.public_key())
+           .serial_number(x509.random_serial_number())
+           .not_valid_before(now - datetime.timedelta(minutes=5))
+           .not_valid_after(now + datetime.timedelta(days=30))
+           .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+           .sign(ca_key, hashes.SHA256()))
+    _write(crt_p, crt.public_bytes(serialization.Encoding.PEM))
+    _write(key_p, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()), secret=True)
+    return crt_p, key_p
+
+
 def server_context():
-    _, crt, key = ensure_tls()
+    ca, crt, key = ensure_tls()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(crt, key)
+    ctx.verify_mode = ssl.CERT_REQUIRED                    # T-11: 단말 인증서가 없으면 접속 거부
+    ctx.load_verify_locations(ca)
     return ctx
 
 
-def client_context():
+def client_context(name=None):
     ca = os.path.join(TLS_DIR, "ca.pem")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)          # 서버 인증서·이름 확인 켜짐
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_verify_locations(ca)
+    if name:
+        ctx.load_cert_chain(*ensure_client(name))          # T-11: 단말도 인증서를 낸다
     return ctx
 
 
@@ -102,8 +153,8 @@ def recv_frame(sock):
     if head is None:
         return None
     n = struct.unpack(">I", head)[0]
-    if n > 65535:
-        raise ValueError("덩어리가 너무 큼")
+    if n > MAX_FRAME:
+        raise ValueError("덩어리가 너무 큼")                  # AV-02
     return _recv_exact(sock, n)
 
 
@@ -126,7 +177,7 @@ class V2NClient:
     def __init__(self, name, center=CENTER):
         self.name = name
         self.center = center
-        self.inbox = queue.Queue()
+        self.inbox = queue.Queue(maxsize=MAX_INBOX)
         self.outbox = queue.Queue(maxsize=100)
         self.connected = False
         self._stop = False
@@ -155,7 +206,7 @@ class V2NClient:
                 if not os.path.exists(os.path.join(TLS_DIR, "ca.pem")):
                     raise ConnectionError("센터 TLS CA가 아직 없음")
                 raw = socket.create_connection(self.center, timeout=3)
-                sock = client_context().wrap_socket(raw, server_hostname=SERVER_NAME)
+                sock = client_context(self.name).wrap_socket(raw, server_hostname=SERVER_NAME)
                 sock.settimeout(0.2)
                 self.connected = True
                 print(f"[{self.name}] V2N: 교통센터 연결됨 ({sock.version()})")
@@ -181,7 +232,12 @@ class V2NClient:
                 continue
             while len(head) >= 4:
                 n = struct.unpack(">I", head[:4])[0]
+                if n > MAX_FRAME:
+                    return                                  # 이상한 센터: 연결을 끊는다 (AV-02)
                 if len(head) < 4 + n:
                     break
-                self.inbox.put(head[4:4 + n])
+                try:
+                    self.inbox.put_nowait(head[4:4 + n])
+                except queue.Full:
+                    pass                                    # 못 꺼내 쌓이면 새것을 버림 (메모리 상한)
                 head = head[4 + n:]

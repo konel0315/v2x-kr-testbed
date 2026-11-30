@@ -43,14 +43,23 @@ def encode(psid, data):
     return bytes([WSMP_VERSION, 0]) + _psid_encode(psid) + _len_encode(len(data)) + data
 
 
+MAX_WSM = 1400        # 메시지 하나 최대 바이트 (AV-02)
+
+
 def decode(wsm):
-    """WSM 바이트 -> (psid, data). 형식이 틀리면 ValueError."""
+    """WSM 바이트 -> (psid, data). 형식이 틀리면 ValueError.
+    M-01: 크기 상한, 헤더, 길이가 정확히 맞는지(남는 바이트도 없는지) 확인한다."""
+    if len(wsm) > MAX_WSM:
+        raise ValueError("WSMP 너무 큼")
     if len(wsm) < 4 or (wsm[0] & 0x07) != WSMP_VERSION or wsm[1] != 0:
         raise ValueError("WSMP 헤더 아님")
-    psid, n1 = _psid_decode(wsm[2:])
-    length, n2 = _len_decode(wsm[2 + n1:])
+    try:
+        psid, n1 = _psid_decode(wsm[2:])
+        length, n2 = _len_decode(wsm[2 + n1:])
+    except IndexError:
+        raise ValueError("WSMP 헤더가 잘림")
     start = 2 + n1 + n2
     data = wsm[start:start + length]
-    if len(data) != length:
+    if len(data) != length or start + length != len(wsm):
         raise ValueError("WSMP 길이 불일치")
     return psid, data

@@ -494,7 +494,30 @@ grep -E "t= *(5[0-9]|6[0-5])\.0s" logs/obu2.out | cut -c1-130
 for f in logs/*.jsonl; do echo "$f  통과 $(grep -c '"ACCEPT"' $f)  거부 $(grep -c '"REJECT"' $f)"; done
 ```
 
-정상 실행이면 모든 파일이 **거부 0**이다. 가짜 메시지를 거부하는지(권한 없는 인증서, 변조, 서명 없음)는 [docs/v2p-v2n.md](docs/v2p-v2n.md)의 "시험으로 확인한 것"에 정리했다.
+정상 실행이면 모든 파일이 **거부 0**이다(`security.jsonl`은 보안 사건 기록이라 0/0). 가짜 메시지를 거부하는지는 실습 5에서 확인한다.
+
+### 실습 5. 보안 패치 확인 (기반 요구사항 44개)
+
+공격 메시지를 직접 만들어 넣고 막히는지 29가지를 본다. 시뮬레이션 없이 30초쯤 걸린다(OpenSCMS는 켜 둔다).
+
+```bash
+python3 scripts/security_check.py
+```
+
+- 마지막 줄이 `결과: 29/29 통과`이면 성공. 각 줄에 요구사항 번호, 공격, 결과가 나온다.
+  예: `[통과] S-07   같은 메시지 다시 보내기(재전송) → REPLAY`
+- 요구사항별로 무엇이 원래 되던 것이고 무엇을 고쳤는지, 패치 전과 후 비교: [docs/security-baseline.md](docs/security-baseline.md)
+
+인증서 폐기·장치 차단(운영자 도구):
+
+```bash
+python3 scripts/scms_admin.py revoke OBU-02    # OBU-02 인증서 폐기 + OpenSCMS에서 장치 차단
+bash scripts/run.sh --coop                     # Ctrl+C 후 확인:
+grep -c CERT_REVOKED logs/RSU-01-gateway.jsonl # 0보다 크면 폐기된 차의 BSM을 거부한 것
+python3 scripts/scms_admin.py restore OBU-02   # 되돌리기
+```
+
+보안 사건(시작·종료·재시작·출처 거부·시계 이상)은 `cat logs/security.jsonl`로 본다.
 
 ---
 
@@ -558,6 +581,9 @@ cd ~/v2x-kr-testbed && git checkout master && git pull
   ```
   `apply.sh`에서 `이미 적용됨`은 그대로 두고 새 것만 적용한다. `provision.py`에 `PED-01 ... ['0x27']`, `TMC-01 ... ['0x8003']`가 나오면 끝.
 
+**보안 패치 버전**(기반 요구사항)은 `git pull`만 하면 된다. OpenSCMS는 다시 빌드할 필요 없다.
+교통센터 TLS 인증서는 단말 인증서를 발급할 수 있게 처음 실행할 때 자동으로 새로 만든다.
+
 ---
 
 # 문제 해결
@@ -589,6 +615,10 @@ cd ~/v2x-kr-testbed && git checkout master && git pull
 | 보행자(노란 점)가 SUMO 화면에 안 보임 | 화면이 너무 작음 | SUMO 화면에서 교차로 동쪽을 확대 |
 | `Address already in use` | 이전 실행 프로그램이 남아 있음 | `pkill -f "radio/air.py\|rsu-gateway\|rsu-signer\|tsc/tsc.py\|obu/obu.py\|ped/ped.py\|center/center.py"; pkill sumo-gui` 후 다시 실행 |
 | VS Code에서 만든 파일이 0바이트 | 저장 안 함 | `Ctrl + S` |
+| OBU에 `신호 UNKNOWN`, signer 화면에 `서명 거부: {'UNTRUSTED_SOURCE': ...}` | V2X-Hub가 보내는 주소가 허용 범위(내 PC, 도커 내부망) 밖 | `cat logs/security.jsonl`에서 보낸 곳 주소 확인 후 `export V2X_SIGN_FROM="127.0.0.0/8,172.16.0.0/12,그주소/32"` 하고 다시 실행 |
+| `root(관리자)로 실행하지 마세요` | `sudo`로 실행함 | `sudo` 없이 실행 (최소 권한, O-01) |
+| `[TMC] TLS 연결 실패 ... certificate required` | 예전 버전 OBU가 단말 인증서 없이 접속 | 모든 프로그램을 새 버전으로 (`git pull`) |
+| security_check에서 `RATE_LIMIT`가 정상 메시지에 나옴 | PC가 매우 느려 시험 메시지가 몰림 | 다시 실행. 계속되면 `V2X_RATE=40 python3 scripts/security_check.py` |
 
 ---
 
@@ -646,7 +676,9 @@ common/                  공통 부품
   j2735.py               BSM·SPaT·MAP·PSM·TIM 생성·해석
   v2n.py                 휴대폰망 흉내: TLS 1.3 연결, 시험용 TLS 인증서 생성
   geo.py                 위치 계산 (내 진행 방향 기준 앞·옆 거리)
-  sec1609.py             IEEE 1609.2 인증서·서명·검증 (검증 4단계)
+  sec1609.py             IEEE 1609.2 인증서·서명·검증 (검증 4단계 + 폐기 목록·시간창·속도 제한)
+  guard.py               받은 메시지 방어: 크기·시간 상한, 재전송, 순서, 값 범위·물리적 타당성, SPaT 충돌 검사
+  clock.py               RSU 시계 감시 (시계가 갑자기 바뀌면 SPaT 송신 잠시 중지)
   scms_client.py         IEEE 1609.2.1 단말 쪽: 등록, 등록인증서, 응용인증서 요청·다운로드
   scms_crypto.py         ECIES·AES-CCM 암호화, 암묵적 인증서 키 복원
   identity.py            장치별 인증서·신뢰 목록 준비 (OBU=BSM, 보행자=PSM, RSU=SPaT·MAP, 센터=TIM)
@@ -656,7 +688,9 @@ common/                  공통 부품
 sumo/                    사거리 1개(판교 부근 가상 좌표), 차량 2대 (보행자는 ped.py가 추가)
 scripts/run.sh           전체 실행
 scripts/openscms.sh      OpenSCMS 켜기(minikube)·주소 연결·상태 확인
-scripts/provision.py     OBU·RSU 인증서 받기 (OpenSCMS)
+scripts/provision.py     OBU·RSU 인증서 받기 (OpenSCMS). 만료가 가까우면 미리 새로 받음
+scripts/security_check.py 보안 점검: 공격 29가지를 넣고 막히는지 확인
+scripts/scms_admin.py    운영자 도구: 인증서 폐기 목록, OpenSCMS 장치 차단·복구
 scripts/build_ieee1609.sh IEEE 1609.2/1609.2.1 ASN.1 → Python 변환기
 openscms-patch/          OpenSCMS 수정본 (응용인증서 PSID 권한, RA의 장치별 PSID 정책)
 ee-data/                 장치 키·인증서 (Git 제외)
@@ -675,8 +709,17 @@ docs/                    계획서, 단계별 기록
 | --- | --- | --- |
 | 1 | 서명 | UNSIGNED, BAD_SIGNATURE |
 | 2 | 권한: 메시지 PSID가 인증서에 있는가 (OBU=BSM, 보행자=PSM, RSU=SPaT·MAP, 센터=TIM) | NO_PERMISSION |
-| 3 | 유효기간 | CERT_EXPIRED |
-| 4 | 발급 체인: 신뢰하는 루트까지 이어지는가 | UNKNOWN_ISSUER |
+| 3 | 유효기간 + 방금 만든 메시지인가(2초), 이미 받은 것인가, 더 새 것을 받았는가 | CERT_EXPIRED, STALE_MESSAGE, REPLAY, OUT_OF_ORDER |
+| 4 | 발급 체인: 신뢰하는 루트까지 이어지는가, 폐기된 인증서인가 | UNKNOWN_ISSUER, CERT_REVOKED |
+
+검증 앞뒤에 더 있는 검사 (보안 패치, [docs/security-baseline.md](docs/security-baseline.md)):
+
+| 언제 | 검사 | 실패 이유 |
+| --- | --- | --- |
+| 검증 전 | 크기 1400바이트, 해석 50 ms 상한 | TOO_LARGE, DECODE_TIMEOUT, BAD_WSMP |
+| 서명 계산 전 | 보낸 쪽(인증서)마다 초당 20개, 검증 20번 실패하면 10초 차단 | RATE_LIMIT, SENDER_BLOCKED |
+| 검증 후 | 값 범위·물리적 타당성 (속도, 거리, 순간이동, 충돌 방향 동시 초록) | NO_POSITION, IMPLAUSIBLE_*, OUT_OF_RANGE, CONFLICTING_GREEN |
+| RSU가 서명하기 전 | 보낸 곳, 메시지 종류, 교차로 번호, 충돌 방향 동시 초록 | UNTRUSTED_SOURCE, WRONG_MESSAGE_TYPE, UNKNOWN_INTERSECTION |
 
 인증서 형식과 서명·검증은 IEEE 1609.2를, 인증서 발급 절차는 IEEE 1609.2.1을 따른다 (OpenSCMS). 자세한 내용: [docs/openscms.md](docs/openscms.md)
 
@@ -691,16 +734,19 @@ docs/                    계획서, 단계별 기록
 | 4~6 | 서명·검증 (처음에는 자체 CA) | [docs/step4-6.md](docs/step4-6.md) |
 | 8 | OpenSCMS로 교체 (IEEE 1609.2.1) | [docs/openscms.md](docs/openscms.md) |
 | 9 | V2P(보행자), V2N(교통센터·하이브리드) | [docs/v2p-v2n.md](docs/v2p-v2n.md) |
+| 10 | 기반 요구사항 44개 보안 패치 | [docs/security-baseline.md](docs/security-baseline.md) |
 
 # 단순화한 점과 앞으로
 
 - 무선은 가상(UDP). 응용인증서는 NonButterfly 방식으로 장치당 1장 (실제 OBU는 버터플라이 키로 여러 장을 받아 바꿔 씀)
-- SCMS 통신은 HTTP (요청 내용은 1609.2.1대로 서명·암호화되지만, 전송 구간 TLS와 OAuth 토큰은 생략)
+- SCMS 통신은 HTTP (요청 내용은 1609.2.1대로 서명·암호화되지만, 전송 구간 TLS와 OAuth 토큰은 생략, N-04)
+- 폐기 목록은 운영자 도구가 만드는 파일이다. OpenSCMS에는 CRL 항목을 추가하는 기능(MA)이 아직 없다 (T-07)
 - 루트 인증서는 장치 출고 때 넣는 것으로 보고, OpenSCMS 폴더에서 한 번 복사해 쓴다 (`ee-data/trust/root.cert`)
 - RSU·OBU는 일반 프로그램으로 실행 (V2X-Hub와 OpenSCMS만 컨테이너)
 - 보행자는 각본대로 움직이는 1명이고, SUMO 화면에는 점(POI)으로 표시한다. 휴대폰망은 내 PC 안의 TCP 연결로 흉내 내고, 교통센터 → RSU 구간(UDP)은 보호하지 않는다
 - 차는 다른 차의 BSM을 받지만 아직 쓰지 않는다 (V2V 응용은 없음)
-- 2차 과제(추가 보안): 재전송 검사, 시각 교차 검사, SPaT 개연성 검사, 위치 대조, 속도 제한, CRL, 인증서 자동 갱신·익명 교체, HSM, HTTPS, Docker 네트워크 분리 + iptables
+- 기반 요구사항 중 남은 것: 인증서 설치 지역 제한(T-06), RSU 관리 화면·SCMS 통신 TLS(N-02, N-04), 익명 인증서 주기적 교체(P-01·P-02), 실제 장비가 필요한 것(HSM, 전파 방해 감지)
+- 선택 요구사항: 조원 조사 후 추가
 
 # 사용한 오픈소스
 

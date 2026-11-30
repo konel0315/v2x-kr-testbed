@@ -87,7 +87,7 @@ def main():
     ident = Identity("PED-01")                                 # SCMS 인증서 준비 (PSM 권한)
     print(f"[PED-01] 인증서 받음: PSID {[hex(p) for p in ident.cert.psids]}")
     radio = Radio("PED-01")
-    temp_id = b"PED1"
+    temp_id = os.urandom(4)                  # P-02: 무작위 임시 ID (이름을 넣지 않는다)
 
     traci.init(port=args.port, label="ped")
     traci.setOrder(args.order)

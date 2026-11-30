@@ -5,7 +5,9 @@
                  1초마다 휴대폰망으로 내려보낸다.
   - 하이브리드(V2X + V2N, 국토부 C-ITS 구축 방침): 같은 서명된 TIM을 RSU에도 넘겨
                  RSU 근처 차량은 직접통신(V2X)으로도 받게 한다. RSU는 서명을 확인한 뒤 그대로 방송한다.
-  - 휴대폰망 구간은 TLS 1.3 (common/v2n.py).
+  - 휴대폰망 구간은 TLS 1.3, 차량 단말도 TLS 인증서를 내야 접속된다 (T-11, common/v2n.py).
+  - 올라온 BSM은 V2X와 똑같이 검증하고(S-09), 시간창·재전송(S-07), 값 범위·타당성(M-02, M-03)도 확인한다.
+  - 차량 하나의 연결에서 오류가 나도 센터는 계속 돈다(S-06). 동시 접속 수에 상한을 둔다(AV-01).
 
 사용법: python3 center/center.py [--zone-north 70 --radius 40 --speed 30] [--no-rsu]
   공사 구간: 교차로 중심에서 북쪽 --zone-north m 지점, 반지름 --radius m, 권고 속도 --speed km/h
@@ -18,12 +20,13 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import geo, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
-from common.identity import Identity  # noqa: E402
+from common import geo, guard, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
+from common.identity import Identity, check_runtime  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
 
 CENTER_LAT, CENTER_LON = 37.40000, 127.11000     # 교차로 중심 (sumo/intersection.nod.xml)
 RSU_FORWARD = ("127.0.0.1", 1517)                # RSU가 '이미 서명된 메시지'를 받는 포트
+MAX_CLIENTS = 200                                # 동시 접속 상한 (AV-01)
 
 
 class Center:
@@ -35,18 +38,24 @@ class Center:
         self.vehicles = {}           # 인증서 번호 -> (위도, 경도, 속도, 받은 시각)
         self.rejected = {}
         self.reports = 0
+        self.plaus = guard.Plausibility(here=(CENTER_LAT, CENTER_LON))
 
     # ---------------- 차량 연결 하나 (TLS)
     def serve_client(self, sock, addr):
         with self.lock:
             self.clients[sock] = addr
-        print(f"[TMC] 차량 단말 연결: {addr[0]}:{addr[1]} ({sock.version()})")
+        who = dict(x[0] for x in sock.getpeercert().get("subject", ())).get("commonName", "?")
+        print(f"[TMC] 차량 단말 연결: {addr[0]}:{addr[1]} ({sock.version()}, 단말 인증서 {who})")
         try:
             while True:
                 wsm = v2n.recv_frame(sock)
                 if wsm is None:
                     break
-                self.on_uplink(wsm)
+                try:
+                    self.on_uplink(wsm)
+                except Exception as e:                    # S-06: 이상한 메시지 하나로 연결·센터가 죽지 않게
+                    self._count("INTERNAL_ERROR")
+                    self.log.event("INTERNAL_ERROR", f"{type(e).__name__}: {e}"[:200], level="ERROR")
         except (OSError, ValueError):
             pass
         finally:
@@ -55,26 +64,48 @@ class Center:
             sock.close()
             print(f"[TMC] 차량 단말 연결 끊김: {addr[0]}:{addr[1]}")
 
+    def _count(self, reason):
+        with self.lock:
+            self.rejected[reason] = self.rejected.get(reason, 0) + 1
+
     def on_uplink(self, wsm):
         t0 = time.perf_counter()
         try:
             p, data = wsmp.decode(wsm)
         except ValueError:
+            self._count("BAD_WSMP")
             return
         if p != psid.BSM:
             return
         try:
             if not sec1609.is_spdu(data):
                 raise sec1609.VerifyError(1, "UNSIGNED")
-            data, cert = self.ident.verifier.verify(data, psid.BSM)
+            data, cert = self.ident.verifier.verify(data, psid.BSM, channel="V2N")
+            gen = self.ident.verifier.last_gen_time
         except sec1609.VerifyError as e:
-            self.rejected[e.reason] = self.rejected.get(e.reason, 0) + 1
+            self._count(e.reason)
             self.log.write("BSM(V2N)", "?", "REJECT", e.reason, auth_status="INVALID",
                            fail_step=e.step, t_start=t0)
             return
-        _, bsm = j2735.decode(data)
-        c = bsm["coreData"]
-        self.vehicles[cert.name] = (c["lat"] / 1e7, c["long"] / 1e7, c["speed"] * 0.02, time.time())
+        try:
+            name, bsm = j2735.decode(data)
+            if name != "BasicSafetyMessage":
+                raise guard.Reject("WRONG_MESSAGE_TYPE", "value")
+            c = bsm["coreData"]
+            with self.lock:
+                lat, lon, speed = self.plaus.position("BSM", cert.name, c["lat"], c["long"],
+                                                      c["speed"], c["heading"], gen)
+        except ValueError:
+            self._count("DECODE_FAIL")
+            self.log.write("BSM(V2N)", cert.name, "DROP", "DECODE_FAIL", auth_status="VALID",
+                           decode_status="INVALID", t_start=t0)
+            return
+        except guard.Reject as e:
+            self._count(e.reason)
+            self.log.write("BSM(V2N)", cert.name, "REJECT", e.reason, auth_status="VALID",
+                           fail_step=e.step, t_start=t0)
+            return
+        self.vehicles[cert.name] = (lat, lon, speed or 0.0, time.time())
         self.reports += 1
         self.log.write("BSM(V2N)", cert.name, "ACCEPT", auth_status="VALID", t_start=t0)
 
@@ -98,6 +129,7 @@ def main():
     ap.add_argument("--no-rsu", action="store_true", help="RSU로 넘기지 않음 (휴대폰망으로만)")
     args = ap.parse_args()
 
+    check_runtime()                                  # O-01 최소 권한, T-09 키 파일 권한
     ident = Identity("TMC-01")                       # SCMS 인증서 준비 (TIM 권한)
     log = V2XLog("TMC-01")
     center = Center(ident, log)
@@ -111,19 +143,29 @@ def main():
     srv.listen()
     print(f"[TMC] 교통센터 시작: 휴대폰망(TLS 1.3) {v2n.CENTER[0]}:{v2n.CENTER[1]}, "
           f"인증서 PSID {[hex(p) for p in ident.cert.psids]}")
+    log.event("START", f"교통센터 시작, 인증서 {ident.cert.name}")
     print(f"[TMC] 공사 구간 안내: 교차로 북쪽 {args.zone_north:.0f}m, 반지름 {args.radius:.0f}m, "
           f"권고 {args.speed:.0f} km/h" + ("" if args.no_rsu else f" (RSU {RSU_FORWARD[1]}에도 전달)"))
+
+    def handshake(raw, addr):
+        raw.settimeout(5)                                        # TLS 인사를 안 끝내고 버티는 접속 차단
+        try:
+            s = ctx.wrap_socket(raw, server_side=True)
+        except (OSError, ValueError) as e:
+            print(f"[TMC] TLS 연결 실패 {addr}: {e}")
+            log.event("TLS_REJECTED", f"{addr[0]}: {type(e).__name__}", level="WARNING")
+            raw.close()
+            return
+        s.settimeout(None)
+        center.serve_client(s, addr)
 
     def accept_loop():
         while True:
             raw, addr = srv.accept()
-            try:
-                s = ctx.wrap_socket(raw, server_side=True)
-            except (OSError, ValueError) as e:
-                print(f"[TMC] TLS 연결 실패 {addr}: {e}")
-                raw.close()
+            if len(center.clients) >= MAX_CLIENTS or threading.active_count() > MAX_CLIENTS + 10:
+                raw.close()                                          # AV-01: 접속 수 상한
                 continue
-            threading.Thread(target=center.serve_client, args=(s, addr), daemon=True).start()
+            threading.Thread(target=handshake, args=(raw, addr), daemon=True).start()
     threading.Thread(target=accept_loop, daemon=True).start()
 
     rsu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

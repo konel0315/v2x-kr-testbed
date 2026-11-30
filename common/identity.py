@@ -6,6 +6,7 @@
   - 중간 CA(ICA, ACA) 인증서는 RA에서 받아 루트로 서명을 확인한 뒤에만 믿는다.
 """
 import os
+import time
 
 from common import psid, scms_client, sec1609 as S
 
@@ -22,6 +23,24 @@ DEVICES = {
 
 OPENSCMS_DIR = os.environ.get("OPENSCMS_DIR", os.path.expanduser("~/openscms/OpenSCMS"))
 TRUST_DIR = os.path.join(scms_client.DATA_DIR, "trust")
+CRL_FILE = os.path.join(TRUST_DIR, "crl.txt")      # 폐기된 인증서 번호 목록 (T-07, scripts/scms_admin.py가 관리)
+RENEW_BEFORE_S = 24 * 3600                         # 만료 하루 전부터 새로 받는다 (T-04)
+WARN_BEFORE_S = 2 * 24 * 3600                      # 만료 이틀 전부터 경고한다 (T-04)
+
+
+def check_runtime():
+    """O-01: 서비스는 관리자(root) 권한 없이 실행한다. T-09: 비밀키 파일은 나만 읽을 수 있어야 한다."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and os.environ.get("V2X_ALLOW_ROOT") != "1":
+        raise RuntimeError("root(관리자)로 실행하지 마세요. 일반 사용자로 실행해야 합니다 (최소 권한).")
+    bad = []
+    for d, _, files in os.walk(scms_client.DATA_DIR):
+        for f in files:
+            if f.endswith(".key"):
+                path = os.path.join(d, f)
+                if os.stat(path).st_mode & 0o077:
+                    os.chmod(path, 0o600)
+                    bad.append(path)
+    return bad
 
 
 def _root():
@@ -62,7 +81,7 @@ def _verifier(leaf):
         if issuer is None or not cert.is_ca or not cert.signed_by(issuer):
             raise RuntimeError(f"RA에서 받은 CA 인증서를 믿을 수 없습니다: {cert}")
         inter.append(cert)
-    return S.Verifier(root, inter)
+    return S.Verifier(root, inter, revocation_file=CRL_FILE)
 
 
 class Identity:
@@ -73,6 +92,8 @@ class Identity:
             raise ValueError(f"등록되지 않은 장치 이름: {name}")
         device_type, psids = DEVICES[name]
         self.name = name
+        for path in check_runtime():
+            print(f"[{name}] 경고: 비밀키 파일 권한이 넓어서 600(나만 읽기)으로 고침: {path}")
         r = scms_client.provision(name, device_type, psids, log=print)
         self.key = r["app_key"]
         self.cert = S.Cert(r["app_cert"])
@@ -84,3 +105,15 @@ class Identity:
 
     def sign(self, payload, p):
         return S.sign_data(payload, p, self.key, self.cert)
+
+    def expires_in(self):
+        """응용인증서가 만료까지 남은 초 (T-04)"""
+        return self.cert.end - time.time()
+
+    def expiry_warning(self):
+        """만료가 다가오면 경고 문장, 아니면 None (T-04)"""
+        left = self.expires_in()
+        if left < WARN_BEFORE_S:
+            return (f"[{self.name}] 경고: 응용인증서가 {left / 3600:.1f}시간 뒤 만료됩니다. "
+                    "python3 scripts/provision.py 로 새로 받으세요.")
+        return None

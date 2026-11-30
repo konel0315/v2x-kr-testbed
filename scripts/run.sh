@@ -18,9 +18,25 @@ for a in "$@"; do
   esac
 done
 OBU_OPT="$COOP"; [ "$V2N" = 0 ] && OBU_OPT="$OBU_OPT --no-v2n"
+if [ "$(id -u)" = 0 ] && [ "$V2X_ALLOW_ROOT" != 1 ]; then echo "root(sudo)로 실행하지 마세요. 일반 사용자로 실행합니다 (O-01 최소 권한)."; exit 1; fi
 mkdir -p logs
 PIDS=()
 start() { local name=$1; shift; "$@" > "logs/$name.out" 2>&1 & PIDS+=($!); }
+# AV-03: RSU·센터 같은 상시 서비스는 죽으면 2초 뒤 자동으로 다시 시작한다 (다른 서비스는 영향 없음)
+supervise() {
+  local name=$1; shift
+  (
+    trap 'kill $child 2>/dev/null; exit 0' TERM INT
+    while true; do
+      "$@" & child=$!
+      wait $child; code=$?
+      echo "[run] $name 종료(코드 $code). 2초 뒤 다시 시작"
+      printf '{"time":"%s","node":"%s","level":"ERROR","event":"RESTART","detail":"exit %s"}\n' \
+        "$(date -u +%FT%T.000+00:00)" "$name" "$code" >> logs/security.jsonl
+      sleep 2
+    done
+  ) > "logs/$name.out" 2>&1 & PIDS+=($!)
+}
 cleanup() { echo; echo "종료 중..."; kill "${PIDS[@]}" 2>/dev/null; wait 2>/dev/null; }
 trap cleanup EXIT INT TERM
 
@@ -31,10 +47,10 @@ if ! curl -s -o /dev/null "http://127.0.0.1:8092/healthcheck"; then
 fi
 python3 -u scripts/provision.py || exit 1
 
-start air      python3 -u radio/air.py
-start gateway  python3 -u rsu-gateway/gateway.py
-start signer   python3 -u rsu-signer/signer.py
-[ "$V2N" = 1 ] && start center python3 -u center/center.py
+supervise air      python3 -u radio/air.py
+supervise gateway  python3 -u rsu-gateway/gateway.py
+supervise signer   python3 -u rsu-signer/signer.py
+[ "$V2N" = 1 ] && supervise center python3 -u center/center.py
 sleep 1.5
 start sumo     sumo-gui -c sumo/intersection.sumocfg --remote-port 8813 --num-clients 4 --start --delay 100
 sleep 2
