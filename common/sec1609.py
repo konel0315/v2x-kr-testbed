@@ -12,10 +12,18 @@ HashedId8 = SHA256(인증서 COER)의 마지막 8바이트
 PSID 35(SecurityMgmt)의 SSP로 표시되고(1609.2.1), 응용인증서의 PSID 권한은 appPermissions에 있다.
 
 검증 순서 (계획서 6단계): 1 서명  2 권한(PSID)  3 유효기간  4 발급 체인
+보안 패치(기반 요구사항)로 추가한 검사:
+  - 해석 전 크기 상한·해석 시간 상한 (AV-02), 해석기 버그 수정 (M-05)      → common/guard.py
+  - 보낸 쪽별 속도 제한·검증 실패가 쌓인 보낸 쪽 잠시 차단 (AV-01)        → 서명 계산 전에 확인
+  - 폐기 목록(CRL)에 있는 인증서 거부 (T-07)                             → 4단계
+  - 3단계에 시간창·재전송·순서 검사 (S-07, M-04)
 """
+import os
+import threading
 import time
 
 from common import ieee1609_gen as _G
+from common import guard
 from common import scms_crypto as X
 
 _CERT = _G.Ieee1609Dot2.Certificate
@@ -107,8 +115,18 @@ def _role(perms):
 
 
 # ---------------------------------------------------------------- 서명된 데이터 (SPDU)
+# pycrate의 ASN.1 객체(_DATA 등)는 모듈에 하나씩이라 여러 스레드가 동시에 쓰면 내용이 섞인다.
+# (교통센터는 차량마다 스레드로 검증하면서 메인 스레드에서 서명한다) → 한 번에 하나씩만 쓴다.
+_ASN_LOCK = threading.RLock()
+
+
 def sign_data(payload, psid, key, cert, gen_time=None):
     """payload(J2735 MessageFrame 바이트)를 1609.2 SignedData로 감싼다. 서명자 인증서를 통째로 넣는다."""
+    with _ASN_LOCK:
+        return _sign_data(payload, psid, key, cert, gen_time)
+
+
+def _sign_data(payload, psid, key, cert, gen_time):
     tbs = {
         "payload": {"data": {"protocolVersion": 3, "content": ("unsecuredData", payload)}},
         "headerInfo": {"psid": psid, "generationTime": time64(gen_time)},
@@ -139,9 +157,13 @@ class VerifyError(Exception):
 
 
 class Verifier:
-    """신뢰하는 루트 인증서와 중간 CA(ICA, ACA)로 SPDU를 검증한다."""
+    """신뢰하는 루트 인증서와 중간 CA(ICA, ACA)로 SPDU를 검증한다.
 
-    def __init__(self, root, intermediates=(), clock_skew=5.0):
+    revocation_file: 폐기된 인증서 번호(HashedId8, 16진수) 한 줄에 하나. 바뀌면 다시 읽는다 (T-07).
+    fresh: False면 시간창·재전송 검사를 하지 않는다 (인증서 요청 응답처럼 메시지가 아닌 것).
+    """
+
+    def __init__(self, root, intermediates=(), clock_skew=5.0, revocation_file=None, fresh=True):
         if root.issuer[0] != "self" or not root.signed_by(None):
             raise ValueError("루트 인증서 자체 서명이 틀림")
         self.root = root
@@ -149,11 +171,43 @@ class Verifier:
         self.skew = clock_skew
         for c in intermediates:
             self.ca[c.hashed_id8] = c
+        self.revocation_file = revocation_file
+        self.revoked, self._crl_mtime, self._crl_checked = set(), None, 0.0
+        self.limiter = guard.SenderLimiter()
+        self.freshness = guard.Freshness() if fresh else None
+        self.last_gen_time = None          # 마지막으로 통과한 메시지의 생성 시각 (타당성 검사에 씀)
+        self._reload_revocations()
+
+    # ---------------- T-07 폐기 목록
+    def _reload_revocations(self):
+        now = time.monotonic()
+        if not self.revocation_file or now - self._crl_checked < 1.0:
+            return
+        self._crl_checked = now
+        try:
+            mtime = os.path.getmtime(self.revocation_file)
+        except OSError:
+            self.revoked, self._crl_mtime = set(), None
+            return
+        if mtime == self._crl_mtime:
+            return
+        ids = set()
+        with open(self.revocation_file) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if len(line) == 16:
+                    try:
+                        ids.add(bytes.fromhex(line))
+                    except ValueError:
+                        pass
+        self.revoked, self._crl_mtime = ids, mtime
 
     def _chain_ok(self, cert, now):
-        """cert에서 루트까지 거슬러 올라가며 발급자 역할, 서명, 기간을 확인"""
+        """cert에서 루트까지 거슬러 올라가며 발급자 역할, 서명, 기간, 폐기 여부를 확인"""
         cur, depth = cert, 0
         while depth < 5:
+            if cur.hashed_id8 in self.revoked:
+                return False
             kind, val = cur.issuer
             if kind == "self":
                 return cur.hashed_id8 == self.root.hashed_id8 and cur.signed_by(None)
@@ -172,33 +226,56 @@ class Verifier:
             cur, depth = issuer, depth + 1
         return False
 
-    def verify(self, spdu, expected_psid, now=None):
-        """검증을 통과하면 (payload, 서명자 인증서) 반환. 실패하면 VerifyError."""
-        now = time.time() if now is None else now
+    def verify(self, spdu, expected_psid, now=None, channel=""):
+        """검증을 통과하면 (payload, 서명자 인증서) 반환. 실패하면 VerifyError.
+        channel: 받은 경로('V2X', 'V2N' ...). 같은 메시지가 두 경로로 오는 하이브리드는 재전송이 아니다."""
+        with _ASN_LOCK:
+            try:
+                return self._verify(spdu, expected_psid, time.time() if now is None else now, channel)
+            except guard.Reject as e:
+                raise VerifyError(e.step, e.reason)
+
+    def _verify(self, spdu, expected_psid, now, channel):
+        guard.check_size(spdu)                                     # AV-02: 해석하기 전에 크기 확인
+        self._reload_revocations()
+        with guard.time_budget():                                  # AV-02: 해석 시간 상한
+            try:
+                _DATA.from_coer(spdu)
+                data = _DATA.get_val()
+            except guard.Reject:
+                raise
+            except Exception:
+                raise VerifyError(1, "DECODE_FAIL")
+            if data["content"][0] != "signedData":
+                raise VerifyError(1, "UNSIGNED")
+            sd = data["content"][1]
+            if sd["signer"][0] != "certificate":
+                raise VerifyError(1, "NO_SIGNER_CERT")
+            try:
+                _CERT.set_val(sd["signer"][1][0])
+                cert = Cert(_CERT.to_coer())
+                _TBS_DATA.set_val(sd["tbsData"])
+                tbs_coer = _TBS_DATA.to_coer()
+            except guard.Reject:
+                raise
+            except Exception:
+                raise VerifyError(1, "BAD_CERT")
+        sender = cert.hashed_id8
+        self.limiter.admit(sender)                                 # AV-01: 서명 계산 전에 보낸 쪽 상한
         try:
-            _DATA.from_coer(spdu)
-            data = _DATA.get_val()
-        except Exception:
-            raise VerifyError(1, "DECODE_FAIL")
-        if data["content"][0] != "signedData":
-            raise VerifyError(1, "UNSIGNED")
-        sd = data["content"][1]
-        if sd["signer"][0] != "certificate":
-            raise VerifyError(1, "NO_SIGNER_CERT")
-        try:
-            _CERT.set_val(sd["signer"][1][0])
-            cert = Cert(_CERT.to_coer())
-        except Exception:
-            raise VerifyError(1, "BAD_CERT")
-        if cert.type != "explicit":
-            # 암묵적 인증서는 발급자를 알아야 공개키가 나오므로 체인 확인을 먼저 한다
-            if not self._chain_ok(cert, now):
-                raise VerifyError(4, "UNKNOWN_ISSUER")
-        _TBS_DATA.set_val(sd["tbsData"])
-        tbs_coer = _TBS_DATA.to_coer()
-        # 1 서명
-        if cert.pub is None or not X.verify(cert.pub, sd["signature"], tbs_coer, cert.coer):
-            raise VerifyError(1, "BAD_SIGNATURE")
+            if sender in self.revoked:
+                raise VerifyError(4, "CERT_REVOKED")               # T-07
+            if cert.type != "explicit":
+                # 암묵적 인증서는 발급자를 알아야 공개키가 나오므로 체인 확인을 먼저 한다
+                if not self._chain_ok(cert, now):
+                    raise VerifyError(4, "UNKNOWN_ISSUER")
+            # 1 서명
+            if cert.pub is None or not X.verify(cert.pub, sd["signature"], tbs_coer, cert.coer):
+                raise VerifyError(1, "BAD_SIGNATURE")
+        except VerifyError as e:
+            if self.limiter.failed(sender):
+                raise VerifyError(e.step, e.reason + "+BLOCKED")
+            raise
         # 2 권한: 메시지의 PSID가 인증서 권한에 있고, 받은 채널(WSMP)의 PSID와 같은가
         psid = sd["tbsData"]["headerInfo"]["psid"]
         if psid != expected_psid or psid not in cert.psids:
@@ -207,7 +284,24 @@ class Verifier:
         gen = sd["tbsData"]["headerInfo"].get("generationTime", 0) / 1e6 + EPOCH_2004
         if not (cert.start - self.skew <= gen <= cert.end) or not (cert.start - self.skew <= now <= cert.end):
             raise VerifyError(3, "CERT_EXPIRED")
-        # 4 발급 체인: 신뢰하는 루트까지 이어지는가
+        # 4 발급 체인: 신뢰하는 루트까지 이어지는가 (폐기된 인증서가 끼어 있으면 실패)
         if not self._chain_ok(cert, now):
-            raise VerifyError(4, "UNKNOWN_ISSUER")
+            raise VerifyError(4, "CERT_REVOKED" if self._revoked_in_chain(cert) else "UNKNOWN_ISSUER")
+        # 3+ 신선도: 방금 만든 메시지인가, 이미 받은 것을 다시 보낸 것은 아닌가 (S-07, M-04)
+        if self.freshness is not None:
+            sig_bytes = repr(sd["signature"]).encode()
+            self.freshness.check(gen, sig_bytes, sender, psid, channel, now)
+        self.last_gen_time = gen
         return sd["tbsData"]["payload"]["data"]["content"][1], cert
+
+    def _revoked_in_chain(self, cert):
+        cur = cert
+        for _ in range(5):
+            if cur.hashed_id8 in self.revoked:
+                return True
+            if cur.issuer[0] == "self":
+                return False
+            cur = self.ca.get(cur.issuer[1])
+            if cur is None:
+                return False
+        return False

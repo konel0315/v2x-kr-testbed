@@ -23,8 +23,8 @@ import time
 import traci
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import geo, intersection, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
-from common.identity import Identity  # noqa: E402
+from common import geo, guard, intersection, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
+from common.identity import Identity, check_runtime  # noqa: E402
 from common.radio import Radio  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
 
@@ -75,13 +75,22 @@ class V2XView:
         self.rejected = {}         # 거부 이유 -> 개수
         self.peds = {}             # 보행자 서명 인증서 번호 -> (상태, 받은 시각)
         self.zones = {}            # TIM packetID -> (구간 목록, 받은 시각, 경로들)
+        self.plaus = guard.Plausibility()   # 보행자 위치의 물리적 타당성 (M-02, M-03)
+
+    def handle(self, wsm, path="V2X"):
+        """S-06: 메시지 하나 처리 중 예상 못 한 오류가 나도 OBU는 계속 달린다."""
+        try:
+            self._handle(wsm, path)
+        except Exception as e:                       # noqa: BLE001
+            self.rejected["INTERNAL_ERROR"] = self.rejected.get("INTERNAL_ERROR", 0) + 1
+            self.log.event("INTERNAL_ERROR", f"{type(e).__name__}: {e}"[:200], level="ERROR")
 
     def _reject(self, mtype, sender, reason, step, t0):
         self.rejected[reason] = self.rejected.get(reason, 0) + 1
         self.log.write(mtype, sender, "REJECT", reason, auth_status="INVALID",
                        fail_step=step, t_start=t0)
 
-    def handle(self, wsm, path="V2X"):
+    def _handle(self, wsm, path):
         """path: 'V2X'(직접통신, 가상 무선) 또는 'V2N'(휴대폰망)"""
         t0 = time.perf_counter()
         try:
@@ -97,16 +106,28 @@ class V2XView:
         if not sec1609.is_spdu(data):
             return self._reject(mtype, sender, "UNSIGNED", 1, t0)
         try:
-            data, cert = self.verifier.verify(data, p)
+            data, cert = self.verifier.verify(data, p, channel=path)
         except sec1609.VerifyError as e:
             return self._reject(mtype, sender, e.reason, e.step, t0)
         sender, auth = cert.name, "VALID"
         try:
             name, value = j2735.decode(data)
-        except Exception:
+            expected = {psid.SPAT: "SPAT", psid.MAP: "MapData", psid.PSM: "PersonalSafetyMessage",
+                        psid.TIM: "TravelerInformation"}[p]
+            if name != expected:
+                raise guard.Reject("WRONG_MESSAGE_TYPE", "value")          # PSID와 내용 종류가 다름
+            if name == "SPAT":
+                guard.check_spat(intersection.spat_states(value))          # M-03: 충돌 방향 동시 초록
+            elif name == "PersonalSafetyMessage":
+                pos = value["position"]
+                self.plaus.position("PSM", sender, pos["lat"], pos["long"], value["speed"],
+                                    value["heading"], self.verifier.last_gen_time)
+        except ValueError:
             self.log.write(mtype, sender, "DROP", "DECODE_FAIL", auth_status=auth,
                            decode_status="INVALID", t_start=t0)
             return
+        except guard.Reject as e:
+            return self._reject(mtype, sender, e.reason, e.step, t0)
         if name == "MapData":
             if self.map is None:
                 self.map = intersection.IntersectionMap(value)
@@ -223,9 +244,13 @@ def main():
     args = ap.parse_args()
 
     name = args.vehicle.upper().replace("OBU", "OBU-0")       # obu1 -> OBU-01
-    temp_id = args.vehicle.upper().encode()[:4].ljust(4, b"0")
+    check_runtime()                                           # O-01 최소 권한, T-09 키 파일 권한
+    # P-01: BSM 임시 ID는 차 이름이 아니라 무작위 값. 인증서(익명)를 바꿀 때 함께 바꾼다.
+    temp_id = os.urandom(4)
     ident = Identity(name)                                    # SCMS 인증서 준비
-    print(f"[{name}] 인증서 받음: PSID {[hex(p) for p in ident.cert.psids]}")
+    print(f"[{name}] 인증서 받음: PSID {[hex(p) for p in ident.cert.psids]}, 임시 ID {temp_id.hex()}")
+    if ident.expiry_warning():
+        print(ident.expiry_warning())                         # T-04
     radio = Radio(name)
     log = V2XLog(name)
     view = V2XView(log, ident.verifier)

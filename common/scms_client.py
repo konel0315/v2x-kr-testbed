@@ -409,10 +409,14 @@ def _aca_response(raw):
     return dec(D21.ScmsPdu, v["content"][1])["content"][1][1]
 
 
-def _app_valid(coer, margin_s=600):
+def _app_valid(coer, margin_s=None):
+    """응용인증서가 아직 쓸 만한가. 만료가 가까우면(기본: 남은 기간이 하루 또는 전체의 20%보다 적으면)
+    False를 돌려줘 미리 새로 받게 한다 (T-04: 만료 전에 갱신)."""
     vp = dec(D2.Certificate, coer)["toBeSigned"]["validityPeriod"]
     start = vp["start"] + EPOCH_2004
     unit, n = vp["duration"]
     sec = {"microseconds": 1e-6, "milliseconds": 1e-3, "seconds": 1, "minutes": 60,
            "hours": 3600, "sixtyHours": 216000, "years": 31556952}[unit] * n
+    if margin_s is None:
+        margin_s = max(600, min(86400, 0.2 * sec))
     return start <= time.time() + 5 and time.time() + margin_s < start + sec
