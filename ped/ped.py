@@ -118,6 +118,9 @@ def main():
                 print(f"[PED-01] t={t:5.1f}s 위험! {vid}가 {math.hypot(vx - x, vy - y):.1f}m 거리로 지나감 "
                       f"(속도 {traci.vehicle.getSpeed(vid):.1f}m/s)")
         lon, lat = traci.simulation.convertGeo(x, y)
+        if ident.rotate_due() and ident.rotate():          # X-06·P-02: 가명 인증서와 임시 ID를 함께 교체
+            temp_id, msg_cnt = os.urandom(4), int.from_bytes(os.urandom(1), "big") % 128
+            print(f"[PED-01] 가명 교체: 인증서 {ident.cert.name[:8]}, 임시 ID {temp_id.hex()}")
         msg_cnt = (msg_cnt + 1) % 128
         psm = j2735.make_psm(msg_cnt, temp_id, lat, lon, speed, ang)
         radio.send(wsmp.encode(psid.PSM, ident.sign(psm, psid.PSM)))   # 서명해서 방송

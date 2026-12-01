@@ -18,6 +18,7 @@ PSID 35(SecurityMgmt)의 SSP로 표시되고(1609.2.1), 응용인증서의 PSID 
   - 폐기 목록(CRL)에 있는 인증서 거부 (T-07)                             → 4단계
   - 3단계에 시간창·재전송·순서 검사 (S-07, M-04)
 """
+import json
 import os
 import threading
 import time
@@ -30,6 +31,8 @@ _CERT = _G.Ieee1609Dot2.Certificate
 _TBS_CERT = _G.Ieee1609Dot2.ToBeSignedCertificate
 _DATA = _G.Ieee1609Dot2.Ieee1609Dot2Data
 _TBS_DATA = _G.Ieee1609Dot2.ToBeSignedData
+_CRL = _G.Ieee1609Dot2CrlBaseTypes.CrlContents
+CRL_PSID = 0x100                 # IEEE 1609.2 CRL용 PSID
 _SSP = _G.Ieee1609Dot2Dot1Protocol.SecurityMgmtSsp
 
 EPOCH_2004 = 1072915200          # 2004-01-01 00:00:00 UTC (1609.2 시각의 기준점)
@@ -163,7 +166,8 @@ class Verifier:
     fresh: False면 시간창·재전송 검사를 하지 않는다 (인증서 요청 응답처럼 메시지가 아닌 것).
     """
 
-    def __init__(self, root, intermediates=(), clock_skew=5.0, revocation_file=None, fresh=True):
+    def __init__(self, root, intermediates=(), clock_skew=5.0, revocation_file=None, fresh=True,
+                 scms_crl_file=None):
         if root.issuer[0] != "self" or not root.signed_by(None):
             raise ValueError("루트 인증서 자체 서명이 틀림")
         self.root = root
@@ -173,6 +177,10 @@ class Verifier:
             self.ca[c.hashed_id8] = c
         self.revocation_file = revocation_file
         self.revoked, self._crl_mtime, self._crl_checked = set(), None, 0.0
+        # X-03·X-05: OpenSCMS가 발행한 CRL(crl_sync.py가 받아 둔 것). HashedId10 목록과 다음 발행 시각
+        self.scms_crl_file = scms_crl_file
+        self.revoked10, self.crl_next, self._scms_mtime = set(), None, None
+        self.crl_psid_quirk = False        # OpenSCMS CRL 서명 PSID 불일치를 만났는가 (기록용)
         self.limiter = guard.SenderLimiter()
         self.freshness = guard.Freshness() if fresh else None
         self.last_gen_time = None          # 마지막으로 통과한 메시지의 생성 시각 (타당성 검사에 씀)
@@ -181,9 +189,12 @@ class Verifier:
     # ---------------- T-07 폐기 목록
     def _reload_revocations(self):
         now = time.monotonic()
-        if not self.revocation_file or now - self._crl_checked < 1.0:
+        if now - self._crl_checked < 1.0:
             return
         self._crl_checked = now
+        self._reload_scms_crl()
+        if not self.revocation_file:
+            return
         try:
             mtime = os.path.getmtime(self.revocation_file)
         except OSError:
@@ -202,11 +213,85 @@ class Verifier:
                         pass
         self.revoked, self._crl_mtime = ids, mtime
 
-    def _chain_ok(self, cert, now):
+    def _reload_scms_crl(self):
+        if not self.scms_crl_file:
+            return
+        try:
+            mtime = os.path.getmtime(self.scms_crl_file)
+        except OSError:
+            return
+        if mtime == self._scms_mtime:
+            return
+        try:
+            with open(self.scms_crl_file) as f:
+                d = json.load(f)
+            self.revoked10 = {bytes.fromhex(x) for x in d.get("ids10", [])}
+            self.crl_next = float(d["next_crl"])
+            self._scms_mtime = mtime
+        except (OSError, ValueError, KeyError):
+            pass                                  # 반쯤 쓴 파일 등: 다음에 다시 읽는다
+
+    def is_revoked(self, cert):
+        """운영자 폐기 목록(HashedId8) 또는 SCMS CRL(HashedId10)에 있는가 (T-07, X-05)"""
+        return cert.hashed_id8 in self.revoked or (
+            bool(self.revoked10) and X.sha256(cert.coer)[-10:] in self.revoked10)
+
+    def crl_state(self, now=None):
+        """X-04: ('NONE' 아직 CRL 없음 | 'OK' | 'STALE' 다음 발행 시각이 지남, 지난 초)"""
+        self._reload_revocations()
+        if self.crl_next is None:
+            return "NONE", 0.0
+        late = (time.time() if now is None else now) - self.crl_next
+        return ("STALE", late) if late > 0 else ("OK", 0.0)
+
+    def check_crl(self, spdu, now=None):
+        """X-03: OpenSCMS에서 받은 CRL(SecuredCrl)을 확인하고 내용(CrlContents)을 돌려준다.
+        서명자 인증서가 신뢰하는 루트까지 이어지고, 서명이 맞고, PSID가 CRL용(0x100)이어야 한다."""
+        now = time.time() if now is None else now
+        with _ASN_LOCK:
+            try:
+                _DATA.from_coer(spdu)
+                data = _DATA.get_val()
+                sd = data["content"][1]
+                if data["content"][0] != "signedData" or sd["signer"][0] != "certificate":
+                    raise VerifyError(1, "CRL_FORMAT")
+                _CERT.set_val(sd["signer"][1][0])
+                cert = Cert(_CERT.to_coer())
+                _TBS_DATA.set_val(sd["tbsData"])
+                tbs_coer = _TBS_DATA.to_coer()
+                inner = sd["tbsData"]["payload"]["data"]["content"]
+                if inner[0] != "unsecuredData":
+                    raise VerifyError(1, "CRL_FORMAT")
+                _CRL.from_coer(inner[1])
+                contents = _CRL.get_val()
+            except VerifyError:
+                raise
+            except Exception:
+                raise VerifyError(1, "CRL_FORMAT")
+        if sd["tbsData"]["headerInfo"]["psid"] != CRL_PSID:
+            raise VerifyError(2, "CRL_PSID")
+        if not self._chain_ok(cert, now, leaf_issuers=(None, "ica", "aca", "root")):
+            raise VerifyError(4, "CRL_SIGNER_UNTRUSTED")
+        if cert.pub is None:
+            raise VerifyError(1, "CRL_BAD_SIGNATURE")
+        if not X.verify(cert.pub, sd["signature"], tbs_coer, cert.coer):
+            # OpenSCMS 버그 대응: OpenSCMS는 CRL을 서명할 때 머리말 PSID를 0x23(보안 관리)으로 넣어 서명하고,
+            # 보낼 때는 0x100(CRL)으로 바꿔 넣는다(oscms-codecs-bridge sign_data.c). 그래서 서명 계산만
+            # 0x23으로 다시 해 본다. 서명자·내용 확인은 그대로라 RA가 이 CRL을 만들었다는 것은 보장된다.
+            tbs35 = dict(sd["tbsData"], headerInfo=dict(sd["tbsData"]["headerInfo"], psid=0x23))
+            with _ASN_LOCK:
+                _TBS_DATA.set_val(tbs35)
+                tbs35_coer = _TBS_DATA.to_coer()
+            if not X.verify(cert.pub, sd["signature"], tbs35_coer, cert.coer):
+                raise VerifyError(1, "CRL_BAD_SIGNATURE")
+            self.crl_psid_quirk = True
+        return contents
+
+    def _chain_ok(self, cert, now, leaf_issuers=(None, "aca")):
         """cert에서 루트까지 거슬러 올라가며 발급자 역할, 서명, 기간, 폐기 여부를 확인"""
         cur, depth = cert, 0
         while depth < 5:
-            if cur.hashed_id8 in self.revoked:
+            if self.is_revoked(cur):
                 return False
             kind, val = cur.issuer
             if kind == "self":
@@ -214,7 +299,7 @@ class Verifier:
             issuer = self.ca.get(val)
             if issuer is None or not issuer.is_ca:
                 return False
-            if cur is cert and issuer.role not in (None, "aca"):
+            if cur is cert and issuer.role not in leaf_issuers:
                 return False                       # 응용인증서는 ACA만 발급할 수 있다
             if not (issuer.start - self.skew <= now <= issuer.end):
                 return False
@@ -263,13 +348,15 @@ class Verifier:
         sender = cert.hashed_id8
         self.limiter.admit(sender)                                 # AV-01: 서명 계산 전에 보낸 쪽 상한
         try:
-            if sender in self.revoked:
-                raise VerifyError(4, "CERT_REVOKED")               # T-07
+            if self.is_revoked(cert):
+                raise VerifyError(4, "CERT_REVOKED")               # T-07, X-05
             if cert.type != "explicit":
                 # 암묵적 인증서는 발급자를 알아야 공개키가 나오므로 체인 확인을 먼저 한다
                 if not self._chain_ok(cert, now):
                     raise VerifyError(4, "UNKNOWN_ISSUER")
-            # 1 서명
+            # 1 서명 (X-09: P-256만 받는다. 다른 곡선은 이유를 따로 남긴다)
+            if sd["signature"][0] != "ecdsaNistP256Signature":
+                raise VerifyError(1, "BAD_ALGORITHM")
             if cert.pub is None or not X.verify(cert.pub, sd["signature"], tbs_coer, cert.coer):
                 raise VerifyError(1, "BAD_SIGNATURE")
         except VerifyError as e:
@@ -281,7 +368,9 @@ class Verifier:
         if psid != expected_psid or psid not in cert.psids:
             raise VerifyError(2, "NO_PERMISSION")
         # 3 유효기간: 생성 시각과 현재 시각이 모두 인증서 기간 안인가
-        gen = sd["tbsData"]["headerInfo"].get("generationTime", 0) / 1e6 + EPOCH_2004
+        if "generationTime" not in sd["tbsData"]["headerInfo"]:
+            raise VerifyError(3, "NO_GENERATION_TIME")             # X-01: 생성 시각이 없으면 거부
+        gen = sd["tbsData"]["headerInfo"]["generationTime"] / 1e6 + EPOCH_2004
         if not (cert.start - self.skew <= gen <= cert.end) or not (cert.start - self.skew <= now <= cert.end):
             raise VerifyError(3, "CERT_EXPIRED")
         # 4 발급 체인: 신뢰하는 루트까지 이어지는가 (폐기된 인증서가 끼어 있으면 실패)
@@ -297,7 +386,7 @@ class Verifier:
     def _revoked_in_chain(self, cert):
         cur = cert
         for _ in range(5):
-            if cur.hashed_id8 in self.revoked:
+            if self.is_revoked(cur):
                 return True
             if cur.issuer[0] == "self":
                 return False

@@ -409,13 +409,18 @@ python3 scripts/provision.py
 [OBU-01] 등록 완료 (obu)
 [OBU-01] 등록인증서 OK  id=...
 [OBU-01] 응용인증서 발급  id=...
-[OBU-01] 준비 완료: 인증서 ..., PSID ['0x20'], 발급자 ...
+[OBU-01] 가명 인증서 2/20 발급  id=...
+...
+[OBU-01] 준비 완료: 인증서 ..., PSID ['0x20'], 발급자 ..., 가명 인증서 20장
 ...
 [PED-01] 준비 완료: 인증서 ..., PSID ['0x27'], 발급자 ...
 [RSU-01] 준비 완료: 인증서 ..., PSID ['0x8002', '0xe0000017'], 발급자 ...
 [TMC-01] 준비 완료: 인증서 ..., PSID ['0x8003'], 발급자 ...
 신뢰 목록: root(...), ica(...), aca(...)
 ```
+
+차량·보행자는 가명 인증서를 20장씩 받는다(선택 요구사항 X-06). 처음 한 번은 몇 분 걸릴 수 있고, 다음부터는 받아 둔 것을 쓴다.
+너무 오래 걸리면 `python3 scripts/provision.py --pool 5`로 줄여도 된다.
 
 ---
 
@@ -498,15 +503,25 @@ for f in logs/*.jsonl; do echo "$f  통과 $(grep -c '"ACCEPT"' $f)  거부 $(gr
 
 ### 실습 5. 보안 패치 확인 (기반 요구사항 44개)
 
-공격 메시지를 직접 만들어 넣고 막히는지 29가지를 본다. 시뮬레이션 없이 30초쯤 걸린다(OpenSCMS는 켜 둔다).
+공격 메시지를 직접 만들어 넣고 막히는지 37가지를 본다(기반 요구사항 29 + 선택 요구사항 8). 시뮬레이션 없이 30초쯤 걸린다(OpenSCMS는 켜 둔다).
 
 ```bash
 python3 scripts/security_check.py
 ```
 
-- 마지막 줄이 `결과: 29/29 통과`이면 성공. 각 줄에 요구사항 번호, 공격, 결과가 나온다.
+- 마지막 줄이 `결과: 37/37 통과`이면 성공. 각 줄에 요구사항 번호, 공격, 결과가 나온다.
+  `[건너뜀] X-06`이 나오면 가명 인증서 묶음을 아직 안 받은 것이다: `python3 scripts/provision.py` 후 다시 실행.
   예: `[통과] S-07   같은 메시지 다시 보내기(재전송) → REPLAY`
 - 요구사항별로 무엇이 원래 되던 것이고 무엇을 고쳤는지, 패치 전과 후 비교: [docs/security-baseline.md](docs/security-baseline.md)
+- 선택 요구사항(X-01~X-10, 미국·유럽·한국이 다르게 정한 곳)과 팀 결정: [docs/selective-requirements.md](docs/selective-requirements.md)
+
+가명 인증서 교체(X-06)를 화면에서 보려면 교체 주기를 줄여 실행한다(기본 5분):
+
+```bash
+V2X_PSEUDONYM_ROTATE_S=20 bash scripts/run.sh --coop
+```
+
+OBU 화면에 `가명 교체: 인증서 776655ec → f67259bb, 임시 ID …`가 나온다.
 
 인증서 폐기·장치 차단(운영자 도구):
 
@@ -581,7 +596,7 @@ cd ~/v2x-kr-testbed && git checkout master && git pull
   ```
   `apply.sh`에서 `이미 적용됨`은 그대로 두고 새 것만 적용한다. `provision.py`에 `PED-01 ... ['0x27']`, `TMC-01 ... ['0x8003']`가 나오면 끝.
 
-**보안 패치 버전**(기반 요구사항)은 `git pull`만 하면 된다. OpenSCMS는 다시 빌드할 필요 없다.
+**보안 패치 버전**(기반·선택 요구사항)은 `git pull` 후 `python3 scripts/provision.py`(가명 인증서 받기)만 하면 된다. OpenSCMS는 다시 빌드할 필요 없다.
 교통센터 TLS 인증서는 단말 인증서를 발급할 수 있게 처음 실행할 때 자동으로 새로 만든다.
 
 ---
@@ -679,6 +694,7 @@ common/                  공통 부품
   sec1609.py             IEEE 1609.2 인증서·서명·검증 (검증 4단계 + 폐기 목록·시간창·속도 제한)
   guard.py               받은 메시지 방어: 크기·시간 상한, 재전송, 순서, 값 범위·물리적 타당성, SPaT 충돌 검사
   clock.py               RSU 시계 감시 (시계가 갑자기 바뀌면 SPaT 송신 잠시 중지)
+  crl_sync.py            RSU가 OpenSCMS에서 CRL·신뢰 목록을 매일 받음, 오래되면 경고 (X-03, X-04)
   scms_client.py         IEEE 1609.2.1 단말 쪽: 등록, 등록인증서, 응용인증서 요청·다운로드
   scms_crypto.py         ECIES·AES-CCM 암호화, 암묵적 인증서 키 복원
   identity.py            장치별 인증서·신뢰 목록 준비 (OBU=BSM, 보행자=PSM, RSU=SPaT·MAP, 센터=TIM)
@@ -689,7 +705,7 @@ sumo/                    사거리 1개(판교 부근 가상 좌표), 차량 2�
 scripts/run.sh           전체 실행
 scripts/openscms.sh      OpenSCMS 켜기(minikube)·주소 연결·상태 확인
 scripts/provision.py     OBU·RSU 인증서 받기 (OpenSCMS). 만료가 가까우면 미리 새로 받음
-scripts/security_check.py 보안 점검: 공격 29가지를 넣고 막히는지 확인
+scripts/security_check.py 보안 점검: 공격 37가지를 넣고 막히는지 확인
 scripts/scms_admin.py    운영자 도구: 인증서 폐기 목록, OpenSCMS 장치 차단·복구
 scripts/build_ieee1609.sh IEEE 1609.2/1609.2.1 ASN.1 → Python 변환기
 openscms-patch/          OpenSCMS 수정본 (응용인증서 PSID 권한, RA의 장치별 PSID 정책)
@@ -735,6 +751,7 @@ docs/                    계획서, 단계별 기록
 | 8 | OpenSCMS로 교체 (IEEE 1609.2.1) | [docs/openscms.md](docs/openscms.md) |
 | 9 | V2P(보행자), V2N(교통센터·하이브리드) | [docs/v2p-v2n.md](docs/v2p-v2n.md) |
 | 10 | 기반 요구사항 44개 보안 패치 | [docs/security-baseline.md](docs/security-baseline.md) |
+| 11 | 선택 요구사항 10개 (팀 결정) | [docs/selective-requirements.md](docs/selective-requirements.md) |
 
 # 단순화한 점과 앞으로
 

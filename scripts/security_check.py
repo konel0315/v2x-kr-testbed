@@ -217,6 +217,71 @@ def main():
     check("T-11", "단말 TLS 인증서 없이 센터 접속", lambda r: r != "CONNECTED", connect(None))
     check("T-11", "단말 TLS 인증서로 센터 접속", "CONNECTED", connect("OBU-01"))
 
+    # ================= 선택 요구사항 (X-01~X-10)
+    print()
+    print("--- 선택 요구사항 ---")
+
+    def raw_signed(ident, header, sig=None):
+        """시험용: 머리말과 서명 종류를 마음대로 정한 SPDU"""
+        payload = j2735.make_bsm(1, b"\x01\x02\x03\x04", LAT, LON, 10.0, 90.0)
+        tbs = {"payload": {"data": {"protocolVersion": 3, "content": ("unsecuredData", payload)}}, "headerInfo": header}
+        S._TBS_DATA.set_val(tbs)
+        coer = S._TBS_DATA.to_coer()
+        signature = sig or S.X.sign(ident.key, coer, ident.cert.coer)
+        S._DATA.set_val({"protocolVersion": 3, "content": ("signedData", {
+            "hashId": "sha256", "tbsData": tbs, "signer": ("certificate", [ident.cert.val]), "signature": signature})})
+        return S._DATA.to_coer()
+
+    check("X-01", "생성 시각이 없는 BSM", "NO_GENERATION_TIME",
+          verify(fresh_verifier(base), raw_signed(obu, {"psid": psid.BSM})))
+    good = S.X.sign(obu.key, b"x", obu.cert.coer)
+    brainpool = ("ecdsaBrainpoolP256r1Signature", good[1])
+    check("X-09", "P-256이 아닌 곡선(brainpool) 서명", "BAD_ALGORITHM",
+          verify(fresh_verifier(base), raw_signed(obu, {"psid": psid.BSM, "generationTime": S.time64()}, brainpool)))
+
+    # X-03·X-05: OpenSCMS에서 CRL을 받아 확인하고, 목록의 인증서를 거부
+    from common import crl_sync, identity as idmod
+    tmpd = tempfile.mkdtemp()
+    idmod.SCMS_CRL_FILE = os.path.join(tmpd, "scms_crl.json")              # 시험용 위치 (실제 파일은 안 건드림)
+    v = S.Verifier(base.root, [c for h, c in base.ca.items() if h != base.root.hashed_id8],
+                   scms_crl_file=idmod.SCMS_CRL_FILE)
+    sync = crl_sync.CrlSync(v, V2XLog("SECURITY-CHECK"), obu.cert.coer)
+    try:
+        n, nxt = sync.fetch()
+        got = f"서명 확인 통과, 폐기 {n}건, 다음 발행까지 {(nxt - time.time()) / 3600:.0f}시간"
+        ok = True
+    except Exception as e:                                       # noqa: BLE001
+        got, ok = f"{type(e).__name__}: {e}"[:120], False
+    check("X-03", "OpenSCMS CRL 받기·서명 확인", True, ok)
+    print(f"         ({got})")
+    if ok:
+        import json as _json
+        d = _json.load(open(idmod.SCMS_CRL_FILE))
+        d["ids10"].append(S.X.sha256(obu2.cert.coer)[-10:].hex())          # OBU-02가 CRL에 오른 상황
+        _json.dump(d, open(idmod.SCMS_CRL_FILE, "w"))
+        v._crl_checked = 0
+        check("X-05", "CRL(HashedId10)에 오른 인증서", "CERT_REVOKED", verify(v, bsm(obu2)))
+        check("X-05", "CRL에 없는 인증서", "ACCEPT", verify(v, bsm(obu)))
+        d["next_crl"] = time.time() - 2 * 3600                              # 다음 발행 시각이 2시간 지남
+        _json.dump(d, open(idmod.SCMS_CRL_FILE, "w"))
+        v._crl_checked = 0
+        check("X-04", "CRL이 오래됨 → 경고하고 계속 전달, 로그에 '불완전'",
+              ("INCOMPLETE", "WARNING", "ACCEPT"),
+              (crl_sync.revocation_label(v), crl_sync.stale_level(v.crl_state()[1]), verify(v, bsm(obu, gen=time.time()))))
+
+    # X-06: 가명 인증서 묶음과 교체
+    if len(obu.pool) >= 2:
+        before = obu.cert.hashed_id8
+        obu.rotate()
+        check("X-06", f"가명 인증서 교체 (묶음 {len(obu.pool)}장)", True,
+              obu.cert.hashed_id8 != before and verify(fresh_verifier(base), bsm(obu)) == "ACCEPT")
+    else:
+        print("[건너뜀] X-06  가명 인증서 묶음이 없음 → python3 scripts/provision.py 로 받은 뒤 다시 실행")
+
+    # X-07: 시각 이상이면 SPaT 중단 (O-04와 같은 장치), X-08: RSU는 보행자 대리 PSM을 서명하지 않음
+    check("X-08", "RSU 서명기에 보행자 PSM을 넣음", "WRONG_MESSAGE_TYPE",
+          sign_check("127.0.0.1", j2735.make_psm(1, b"abcd", LAT, LON, 1.0, 0.0), psid.PSM))
+
     print()
     print(f"결과: {sum(RESULTS)}/{len(RESULTS)} 통과")
     sys.exit(0 if all(RESULTS) else 1)

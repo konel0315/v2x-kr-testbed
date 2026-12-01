@@ -23,7 +23,7 @@ import time
 import traci
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import geo, guard, intersection, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
+from common import crl_sync, geo, guard, intersection, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
 from common.identity import Identity, check_runtime  # noqa: E402
 from common.radio import Radio  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
@@ -248,7 +248,8 @@ def main():
     # P-01: BSM 임시 ID는 차 이름이 아니라 무작위 값. 인증서(익명)를 바꿀 때 함께 바꾼다.
     temp_id = os.urandom(4)
     ident = Identity(name)                                    # SCMS 인증서 준비
-    print(f"[{name}] 인증서 받음: PSID {[hex(p) for p in ident.cert.psids]}, 임시 ID {temp_id.hex()}")
+    print(f"[{name}] 인증서 받음: PSID {[hex(p) for p in ident.cert.psids]}, 임시 ID {temp_id.hex()}, "
+          f"가명 인증서 {len(ident.pool)}장")
     if ident.expiry_warning():
         print(ident.expiry_warning())                         # T-04
     radio = Radio(name)
@@ -264,6 +265,7 @@ def main():
     while traci.simulation.getMinExpectedNumber() > 0:
         t0 = time.monotonic()
         traci.simulationStep()
+        view.log.revocation = crl_sync.revocation_label(view.verifier)
         for wsm in radio.recv_all():
             view.handle(wsm, "V2X")
         if modem:
@@ -278,6 +280,11 @@ def main():
                 v2x_driving = True
                 print(f"[{name}] MAP 수신: 이제 V2X 신호만 보고 주행")
             seen = True
+            if ident.rotate_due():
+                old = ident.cert.name
+                if ident.rotate():                            # X-06·P-01: 가명 인증서와 임시 ID를 함께 바꾼다
+                    temp_id, msg_cnt = os.urandom(4), int.from_bytes(os.urandom(1), "big") % 128
+                    print(f"[{name}] 가명 교체: 인증서 {old[:8]} → {ident.cert.name[:8]}, 임시 ID {temp_id.hex()}")
             msg_cnt = (msg_cnt + 1) % 128                     # J2735 MsgCount: 0..127 순환
             bsm = j2735.make_bsm(msg_cnt, temp_id, **state)
             signed = wsmp.encode(psid.BSM, ident.sign(bsm, psid.BSM))

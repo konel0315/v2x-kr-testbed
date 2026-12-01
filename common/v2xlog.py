@@ -28,6 +28,7 @@ class V2XLog:
         self.f = open(self.path, "a", buffering=1)
         self.sec = open(SECURITY_LOG, "a", buffering=1)
         self.slow = 0
+        self.revocation = None   # X-04: 폐기 확인 상태 (COMPLETE / INCOMPLETE / NO_CRL), 받는 프로그램이 정함
         atexit.register(lambda: self.event("STOP", "프로그램 종료"))
 
     def write(self, msg_type, sender, decision, reason="NONE", auth_status="NOT_CHECKED",
@@ -44,6 +45,8 @@ class V2XLog:
             "meta": {"processing_time_ms": ms, "slow": bool(ms and ms > SLOW_MS),
                      "node": self.node, "process_state": "RUNNING"},
         }
+        if self.revocation:
+            rec["auth"]["revocation_check"] = self.revocation
         self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
 

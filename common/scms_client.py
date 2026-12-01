@@ -297,17 +297,20 @@ def _explicit_point(coer):
 
 
 # ------------------------------------------------------------ 2~3. 응용인증서
-def authorize(store, enr_cert, enr_key, psids, ra_url=RA_URL, hours=168, wait_s=60):
+def authorize(store, enr_cert, enr_key, psids, ra_url=RA_URL, hours=168, wait_s=60, slot="app"):
     """응용인증서(명시적, NonButterfly)를 요청하고 다운로드합니다.
+    slot: 저장 이름. "app"이 기본 인증서, "app1"·"app2"…는 가명 인증서 묶음(X-06).
     → (응용인증서 COER, 응용 비밀키)"""
-    app_key = store.key("app.key")
+    app_key = store.key(f"{slot}.key")
     ra_cert = fetch_ra_cert(ra_url)
+    req_file = f"{slot}-request.hash"
 
-    if store.has("app-request.hash"):
-        req_hash = store.read("app-request.hash").decode()
+    if store.has(req_file):
+        req_hash = store.read(req_file).decode()
         next_dl = 0
     else:
-        req_hash, next_dl = _request_app_cert(store, enr_cert, enr_key, app_key, psids, ra_cert, ra_url, hours)
+        req_hash, next_dl = _request_app_cert(store, enr_cert, enr_key, app_key, psids, ra_cert, ra_url, hours,
+                                              req_file=req_file)
 
     # 3. 다운로드: RA가 알려 준 다운로드 시각(nextDlTime)까지 기다렸다가 받는다
     filename = f"{req_hash.upper()}.zip"
@@ -327,7 +330,7 @@ def authorize(store, enr_cert, enr_key, psids, ra_url=RA_URL, hours=168, wait_s=
         if st == 404 and time.time() < deadline:
             time.sleep(3)                              # 아직 ACA가 발급 중
             continue
-        os.remove(store.path("app-request.hash"))      # 다음 실행 때 새로 요청하도록
+        os.remove(store.path(req_file))                # 다음 실행 때 새로 요청하도록
         _ok(st, body, h, "응용인증서 다운로드")
 
     zf = zipfile.ZipFile(io.BytesIO(body))
@@ -338,8 +341,8 @@ def authorize(store, enr_cert, enr_key, psids, ra_url=RA_URL, hours=168, wait_s=
     app_cert = cert_coer(resp["certificate"])
     if _explicit_point(app_cert) != X.pubkey_to_point(app_key.public_key()):
         raise ScmsError("받은 응용인증서의 공개키가 내 키와 다릅니다")
-    store.write("app.cert", app_cert)
-    os.remove(store.path("app-request.hash"))
+    store.write(f"{slot}.cert", app_cert)
+    os.remove(store.path(req_file))
     return app_cert, app_key
 
 
@@ -364,7 +367,39 @@ def provision(name, device_type, psids, ra_url=RA_URL, eca_url=ECA_URL, log=prin
     return {"app_cert": app_cert, "app_key": app_key, "enr_cert": enr_cert, "chain": chain}
 
 
-def _request_app_cert(store, enr_cert, enr_key, app_key, psids, ra_cert, ra_url, hours, tries=3):
+def pseudonym_pool(name, psids, size, ra_url=RA_URL, log=print):
+    """X-06: 가명 인증서 묶음. 기본 인증서("app") 외에 "app1"…"app{size-1}"을 갖춘다.
+    이미 있고 유효한 것은 다시 받지 않는다. → [(인증서, 비밀키), ...] (기본 인증서 포함)"""
+    store = Store(name)
+    enr_cert, enr_key = store.read("enrollment.cert"), store.key("enrollment.key")
+    pool = [(store.read("app.cert"), store.key("app.key"))]
+    for i in range(1, size):
+        slot = f"app{i}"
+        if store.has(f"{slot}.cert") and store.has(f"{slot}.key") and _app_valid(store.read(f"{slot}.cert")):
+            pool.append((store.read(f"{slot}.cert"), store.key(f"{slot}.key")))
+            continue
+        if store.has(f"{slot}.key") and not store.has(f"{slot}-request.hash"):
+            os.remove(store.path(f"{slot}.key"))
+        cert, key = authorize(store, enr_cert, enr_key, psids, ra_url, slot=slot)
+        log(f"[{name}] 가명 인증서 {i + 1}/{size} 발급  id={hid8(cert).hex()}")
+        pool.append((cert, key))
+    return pool
+
+
+def load_pool(name):
+    """이미 받아 둔 유효한 가명 인증서들 (네트워크 없이). → [(인증서, 비밀키), ...]"""
+    store = Store(name)
+    out = []
+    for f in sorted(os.listdir(store.dir)):
+        if f.startswith("app") and f.endswith(".cert"):
+            slot = f[:-5]
+            if store.has(f"{slot}.key") and _app_valid(store.read(f)):
+                out.append((store.read(f), store.key(f"{slot}.key")))
+    return out
+
+
+def _request_app_cert(store, enr_cert, enr_key, app_key, psids, ra_cert, ra_url, hours, tries=3,
+                      req_file="app-request.hash"):
     """2. 응용인증서 요청 → (requestHash hex, nextDlTime)"""
     for attempt in range(tries):
         now = time32()
@@ -391,7 +426,7 @@ def _request_app_cert(store, enr_cert, enr_key, app_key, psids, ra_cert, ra_url,
         inner, _ = open_signed(body, X.point_to_pubkey(_explicit_point(ra_cert)))   # RA 서명 확인
         ack = dec(D21.ScmsPdu, inner)["content"][1][1]
         req_hash = ack["requestHash"].hex()
-        store.write("app-request.hash", req_hash.encode())
+        store.write(req_file, req_hash.encode())
         return req_hash, ack["nextDlTime"]
     raise ScmsError("응용인증서 요청 실패")
 

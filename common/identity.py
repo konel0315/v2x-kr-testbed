@@ -24,6 +24,11 @@ DEVICES = {
 OPENSCMS_DIR = os.environ.get("OPENSCMS_DIR", os.path.expanduser("~/openscms/OpenSCMS"))
 TRUST_DIR = os.path.join(scms_client.DATA_DIR, "trust")
 CRL_FILE = os.path.join(TRUST_DIR, "crl.txt")      # 폐기된 인증서 번호 목록 (T-07, scripts/scms_admin.py가 관리)
+SCMS_CRL_FILE = os.path.join(TRUST_DIR, "scms_crl.json")   # OpenSCMS가 발행한 CRL (X-03, common/crl_sync.py가 받음)
+# X-06: 가명 인증서를 쓰는 장치(차량·보행자)와 묶음 크기, 교체 주기
+PSEUDONYM_DEVICES = ("OBU-01", "OBU-02", "PED-01")
+PSEUDONYM_POOL = int(os.environ.get("V2X_PSEUDONYM_POOL", 20))          # 주당 20장 (팀 결정 X-06)
+PSEUDONYM_ROTATE_S = float(os.environ.get("V2X_PSEUDONYM_ROTATE_S", 300))  # 5분마다 교체 (팀 정책)
 RENEW_BEFORE_S = 24 * 3600                         # 만료 하루 전부터 새로 받는다 (T-04)
 WARN_BEFORE_S = 2 * 24 * 3600                      # 만료 이틀 전부터 경고한다 (T-04)
 
@@ -81,7 +86,7 @@ def _verifier(leaf):
         if issuer is None or not cert.is_ca or not cert.signed_by(issuer):
             raise RuntimeError(f"RA에서 받은 CA 인증서를 믿을 수 없습니다: {cert}")
         inter.append(cert)
-    return S.Verifier(root, inter, revocation_file=CRL_FILE)
+    return S.Verifier(root, inter, revocation_file=CRL_FILE, scms_crl_file=SCMS_CRL_FILE)
 
 
 class Identity:
@@ -102,6 +107,23 @@ class Identity:
             raise RuntimeError(f"[{name}] 응용인증서에 PSID {missing} 권한이 없습니다. "
                                "OpenSCMS 수정본(openscms-patch)이 적용됐는지 확인하세요.")
         self.verifier = _verifier(r["app_cert"])
+        # X-06: 가명 인증서 묶음 (provision.py가 미리 받아 둔 것). 없으면 기본 인증서 한 장으로 동작
+        self.pool = [(S.Cert(c), k) for c, k in scms_client.load_pool(name)] if name in PSEUDONYM_DEVICES else []
+        self.pool = [(c, k) for c, k in self.pool if all(p in c.psids for p in psids)] or [(self.cert, self.key)]
+        self.pool_index = next((i for i, (c, _) in enumerate(self.pool) if c.coer == self.cert.coer), 0)
+        self.rotated_at = time.monotonic()
+
+    def rotate(self):
+        """X-06·P-01: 다음 가명 인증서로 바꾼다. 바뀌면 True (호출한 쪽은 임시 ID도 함께 바꾼다)"""
+        self.rotated_at = time.monotonic()
+        if len(self.pool) < 2:
+            return False
+        self.pool_index = (self.pool_index + 1) % len(self.pool)
+        self.cert, self.key = self.pool[self.pool_index]
+        return True
+
+    def rotate_due(self):
+        return self.name in PSEUDONYM_DEVICES and time.monotonic() - self.rotated_at >= PSEUDONYM_ROTATE_S
 
     def sign(self, payload, p):
         return S.sign_data(payload, p, self.key, self.cert)

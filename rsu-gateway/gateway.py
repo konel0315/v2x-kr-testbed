@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import guard, j2735, psid, sec1609, wsmp  # noqa: E402
+from common import crl_sync, guard, j2735, psid, scms_client, sec1609, wsmp  # noqa: E402
 from common.identity import check_runtime, trust_store  # noqa: E402
 from common.radio import Radio  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
@@ -85,9 +85,13 @@ def main():
 
     plaus = guard.Plausibility(here=RSU_POS)
     log.event("START", f"RSU 수신 게이트웨이 시작, 신뢰 목록 {len(verifier.ca)}개")
+    # X-03·X-04: 시작할 때와 그 뒤 24시간마다 OpenSCMS에서 CRL·신뢰 목록을 받는다
+    sync = crl_sync.CrlSync(verifier, log, scms_client.Store("RSU-01").read("app.cert"))
 
     count, rejected, last_report = {}, {}, time.monotonic()
     while True:
+        sync.tick()
+        log.revocation = crl_sync.revocation_label(verifier)
         wsm = radio.recv(timeout=1.0)
         if wsm is not None:
             try:

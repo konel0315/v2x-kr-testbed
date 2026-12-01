@@ -20,7 +20,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import geo, guard, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
+from common import crl_sync, geo, guard, j2735, psid, sec1609, v2n, wsmp  # noqa: E402
 from common.identity import Identity, check_runtime  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
 
@@ -173,6 +173,7 @@ def main():
     start = time.time()
     while True:
         t0 = time.perf_counter()
+        log.revocation = crl_sync.revocation_label(ident.verifier)      # X-04
         msg_cnt = (msg_cnt + 1) % 128
         tim = j2735.make_tim(msg_cnt, packet_id, zone_lat, zone_lon, args.radius, args.speed,
                              duration_min=120, start=start)

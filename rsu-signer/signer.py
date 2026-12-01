@@ -26,7 +26,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from common import clock, guard, intersection, j2735, psid, sec1609, wsmp  # noqa: E402
+from common import clock, crl_sync, guard, intersection, j2735, psid, sec1609, wsmp  # noqa: E402
 from common.identity import Identity, check_runtime  # noqa: E402
 from common.radio import Radio  # noqa: E402
 from common.v2xlog import V2XLog  # noqa: E402
@@ -143,6 +143,7 @@ def main():
     count, rejected, last_report, last_cert_check = {}, {}, time.monotonic(), 0.0
     while True:
         ready, _, _ = select.select([sock, fwd], [], [], 0.2)
+        log.revocation = crl_sync.revocation_label(ident.verifier)
         jump = watch.check()
         if jump is not None:
             log.event("CLOCK_JUMP", f"시계가 {jump * 1000:+.0f} ms 바뀜. {clock.HOLD:.0f}초 동안 SPaT 송신 중지",
